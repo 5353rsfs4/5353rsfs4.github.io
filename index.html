@@ -899,7 +899,7 @@ const ENEMY_DETECT_TIME = 1.2;    // seconds of continuous sight before alerted
 
 // ---- Map ----
 // 0 = empty, >0 = wall type
-const MAP_W = 48, MAP_H = 48;
+const MAP_W = 36, MAP_H = 36;
 const PLAYER_START_X = 15.5, PLAYER_START_Y = 17.5;
 // Ground elevation per cell (Dust2-style high/low ground).  0 = ground,
 // 0.4 = terrace (just under standing eye height), 0.8 = high platform.
@@ -914,7 +914,7 @@ function elevAtPos(x, y) { return elevAt(Math.floor(x), Math.floor(y)); }
 let mapData = generateMap();
 
 // ---- Procedural map generation (one fresh layout per wave) ----
-// 48x48, solid border, scattered colored wall "rooms"/cover, plus raised
+// 36x36, solid border, scattered colored wall "rooms"/cover, plus raised
 // terraces (Dust2-style high ground).  Guarantees the player's spawn (and
 // current) cell stays clear & at ground level, and the layout is fully
 // connected so enemies can always path to the player.
@@ -940,7 +940,7 @@ function generateMap(keepX, keepY, depth = 0) {
   // Scatter textured wall blobs (rooms / cover) — weighted toward
   // sandstone/plaster/wood so layouts read like a desert town
   const types = [1,1,2,2,3,4,5,5,6];
-  const blobs = 18 + Math.floor(Math.random() * 9); // 18-26 (bigger map)
+  const blobs = 12 + Math.floor(Math.random() * 7); // 12-18
   for (let i = 0; i < blobs; i++) {
     const bw = 2 + Math.floor(Math.random() * 4);
     const bh = 2 + Math.floor(Math.random() * 4);
@@ -960,7 +960,7 @@ function generateMap(keepX, keepY, depth = 0) {
   // single terrace — crouch (0.35) and it becomes genuine cover.  0.8 is a
   // true sniper platform.  Terraces never touch walls or the spawn-clear
   // zones, so every step is at most 0.4 high and everything stays walkable.
-  const terraces = 4 + Math.floor(Math.random() * 3);  // 4-6
+  const terraces = 3 + Math.floor(Math.random() * 2);  // 3-4
   for (let i = 0; i < terraces; i++) {
     const cx = 3 + Math.floor(Math.random() * (W - 6));
     const cy = 3 + Math.floor(Math.random() * (H - 6));
@@ -3243,6 +3243,7 @@ function renderEnemies() {
   for (const e of visibleEnemies) {
     const def = enemyTypes[e.type];
     const sprite = enemySprites[e.type];
+    e.onScreen = false;     // reset — set to true only if actually painted
     if (!sprite) continue;
 
     // Sprite position relative to player
@@ -3291,6 +3292,7 @@ function renderEnemies() {
     // Draw column by column with drawImage slicing — GPU-accelerated,
     // far cheaper than per-pixel fillRect.
     ctx.globalAlpha = shade;
+    let drawnCols = 0;   // how many screen columns actually got painted
     for (let x = Math.max(0, drawStartX); x < Math.min(W, drawEndX); x++) {
       if (transformY >= zBuffer[x]) continue; // Behind a wall
       const texX = Math.floor((x - drawStartX) / spriteWidth * SPRITE_RES);
@@ -3302,6 +3304,7 @@ function renderEnemies() {
         if (visH <= 0) continue;   // fully hidden behind the ledge
         const srcH = Math.max(1, Math.floor(SPRITE_RES * (visH / spriteHeight)));
         ctx.drawImage(sprite.normal, texX, 0, 1, srcH, x, drawStartY, 1, visH);
+        drawnCols++;
         continue;
       }
       if (headScale > 1) {
@@ -3315,7 +3318,12 @@ function renderEnemies() {
         ctx.drawImage(sprite.normal, texX, 0, 1, SPRITE_RES,
                        x, drawStartY, 1, spriteHeight);
       }
+      drawnCols++;
     }
+    // Did the player actually SEE this enemy this frame?  (on screen and
+    // not hidden by a wall or a terrace ledge.)  The minimap uses this so
+    // only spotted enemies ever appear on the map.
+    e.onScreen = drawnCols > 0;
     // Hurt flash overlay
     if (hurt) {
       ctx.globalAlpha = e.hurtFlash * 0.65 * shade;
@@ -3398,6 +3406,7 @@ function renderAllies() {
   for (const a of visible) {
     const def = allyTypes.ally;
     const sprite = allySprites[a.type];
+    a.onScreen = false;
     if (!sprite) continue;
 
     const spriteX = a.x - player.x;
@@ -3429,6 +3438,7 @@ function renderAllies() {
     const headScaled = headScreenH * headScale;
 
     ctx.globalAlpha = shade;
+    let drawnCols = 0;   // columns actually painted → "can the player see it?"
     for (let x = Math.max(0, drawStartX); x < Math.min(W, drawEndX); x++) {
       if (transformY >= zBuffer[x]) continue;
       const texX = Math.floor((x - drawStartX) / spriteWidth * SPRITE_RES);
@@ -3439,6 +3449,7 @@ function renderAllies() {
         if (visH <= 0) continue;
         const srcH = Math.max(1, Math.floor(SPRITE_RES * (visH / spriteHeight)));
         ctx.drawImage(sprite.normal, texX, 0, 1, srcH, x, drawStartY, 1, visH);
+        drawnCols++;
         continue;
       }
       if (headScale > 1) {
@@ -3450,7 +3461,9 @@ function renderAllies() {
         ctx.drawImage(sprite.normal, texX, 0, 1, SPRITE_RES,
                        x, drawStartY, 1, spriteHeight);
       }
+      drawnCols++;
     }
+    a.onScreen = drawnCols > 0;
     if (hurt) {
       ctx.globalAlpha = a.hurtFlash * 0.65 * shade;
       for (let x = Math.max(0, drawStartX); x < Math.min(W, drawEndX); x++) {
@@ -4188,18 +4201,20 @@ function renderMuzzleFlash() {
 }
 
 // ---- Minimap ----
+// Kept inside the original game canvas: no extra DOM layer, resize hook or
+// body-state class is involved, so minimap rendering cannot affect mouse lock.
+// Only enemies actually rendered in the player's view are plotted.
 function renderMinimap() {
-  const cellSize = 2;
+  const cellSize = IS_MOBILE ? 1 : 3;
   const mapW = MAP_W * cellSize;
   const mapH = MAP_H * cellSize;
-  const offsetX = 10;
-  const offsetY = 10;
+  const offsetX = IS_MOBILE ? 8 : 15;
+  const offsetY = IS_MOBILE ? 8 : 15;
 
-  // Background
   ctx.fillStyle = 'rgba(0,10,20,0.7)';
   ctx.fillRect(offsetX - 3, offsetY - 3, mapW + 6, mapH + 6);
-
   ctx.strokeStyle = 'rgba(0,255,204,0.3)';
+  ctx.lineWidth = 1;
   ctx.strokeRect(offsetX - 3, offsetY - 3, mapW + 6, mapH + 6);
 
   // Terraces (under the walls) — brighter = higher ground
@@ -4224,40 +4239,52 @@ function renderMinimap() {
     }
   }
 
-  // Enemies
-  for (const e of enemies) {
-    if (e.dead) continue;
-    const def = enemyTypes[e.type];
-    ctx.fillStyle = def.color;
-    const ex = offsetX + e.x * cellSize;
-    const ey = offsetY + e.y * cellSize;
-    ctx.beginPath();
-    ctx.arc(ex, ey, 1.8, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Player
   const px = offsetX + player.x * cellSize;
   const py = offsetY + player.y * cellSize;
-  ctx.fillStyle = '#00ffcc';
-  ctx.beginPath();
-  ctx.arc(px, py, 2.2, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Player direction
-  ctx.strokeStyle = '#00ffcc';
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(px, py);
-  ctx.lineTo(px + dirX * 9, py + dirY * 9);
-  ctx.stroke();
+  const coneR = Math.max(14, cellSize * 7);
 
   // FOV cone
   ctx.fillStyle = 'rgba(0,255,204,0.08)';
   ctx.beginPath();
   ctx.moveTo(px, py);
-  ctx.arc(px, py, 15, player.dir - FOV/2, player.dir + FOV/2);
+  ctx.arc(px, py, coneR, player.dir - FOV/2, player.dir + FOV/2);
   ctx.closePath();
+  ctx.fill();
+
+  // Player direction
+  ctx.strokeStyle = '#00ffcc';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(px, py);
+  ctx.lineTo(px + dirX * coneR, py + dirY * coneR);
+  ctx.stroke();
+
+  // Enemies — only those actually visible in the 3D view this frame.
+  const dotR = IS_MOBILE ? 1.2 : 2.5;
+  for (const e of enemies) {
+    if (e.dead || !e.onScreen) continue;
+    const def = enemyTypes[e.type];
+    const ex = offsetX + e.x * cellSize;
+    const ey = offsetY + e.y * cellSize;
+    ctx.fillStyle = def.color;
+    ctx.beginPath();
+    ctx.arc(ex, ey, dotR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Allies
+  for (const a of allies) {
+    if (a.dead) continue;
+    ctx.fillStyle = '#33e0ff';
+    ctx.beginPath();
+    ctx.arc(offsetX + a.x * cellSize, offsetY + a.y * cellSize, dotR * 0.85, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Player
+  ctx.fillStyle = '#00ffcc';
+  ctx.beginPath();
+  ctx.arc(px, py, IS_MOBILE ? 1.6 : 3, 0, Math.PI * 2);
   ctx.fill();
 }
 
